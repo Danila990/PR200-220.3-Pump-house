@@ -1,0 +1,218 @@
+Снимите I/O-адреса: в свойствах слейва каждому PZD соответствует адрес (первая колонка — PKW, вторая — PZD; адреса PZD1–PZD2 фиксированы, PZD3–PZD10 задаются на вкладке Device Specific Parameters). Запишите их — в коде ниже я использую пример: привод 1 → QW96/QW98 и IW96/IW98, привод 2 → QW100/QW102 и IW100/IW102. Подставьте свои.
+
+FUNCTION_BLOCK "FB_VedaDrive"
+{ S7_Optimized_Access := 'FALSE' }
+VAR_INPUT
+    bRunFwd     : BOOL;     // Пуск вперёд
+    bRunRev     : BOOL;     // Пуск назад (реверс)
+    rFreqSet    : REAL;     // Задание частоты, Гц
+    bFaultReset : BOOL;     // Сброс аварии (импульс, один цикл)
+    iStat       : INT;      // PZD1: слово состояния (из %IW)
+    iAct        : INT;      // PZD2: выходная частота x100 (из %IW)
+END_VAR
+VAR_OUTPUT
+    bRunning    : BOOL;     // 1 = привод в работе
+    rFreqAct    : REAL;     // Выходная частота, Гц
+    wCmd        : WORD;     // PZD1: команда (в %QW)
+    wSet        : WORD;     // PZD2: задание x100 (в %QW)
+END_VAR
+VAR
+    bResetOld   : BOOL;
+END_VAR
+VAR CONSTANT
+    CMD_STOP    : WORD := 16#0000;  // Стоп
+    CMD_RUN_FWD : WORD := 16#0001;  // Бит 0: пуск вперёд
+    CMD_RUN_REV : WORD := 16#0002;  // Бит 1: пуск назад
+    CMD_RESET   : WORD := 16#0040;  // Сброс аварии - СВЕРИТЬ с картой битов прошивки!
+END_VAR
+VAR_TEMP
+    rSetLim     : REAL;
+BEGIN
+
+    // --- Формирование команды ---
+    IF #bFaultReset AND NOT #bResetOld THEN
+        #wCmd := #CMD_RESET;                        // импульс сброса аварии
+    ELSIF #bRunFwd AND NOT #bRunRev THEN
+        #wCmd := #CMD_RUN_FWD;
+    ELSIF #bRunRev THEN
+        #wCmd := #CMD_RUN_REV;
+    ELSE
+        #wCmd := #CMD_STOP;
+    END_IF;
+    #bResetOld := #bFaultReset;
+
+    // --- Задание частоты: Гц -> 0,01 Гц ---
+    #rSetLim := LIMIT(MN := 0.0, IN := #rFreqSet, MX := 50.0);  // MX = F01.10/F01.12
+    #wSet   := INT_TO_WORD(REAL_TO_INT(#rSetLim * 100.0));
+
+    // --- Разбор ответа ПЧ ---
+    #bRunning := (#iStat.%X0 = TRUE);               // бит 0: 1 = в работе
+    #rFreqAct := INT_TO_REAL(#iAct) / 100.0;        // обратно в Гц
+
+END_FUNCTION_BLOCK
+
+
+// ===== Привод 1 (адрес DP = 1) =====
+"FB_VedaDrive_DB1"(bRunFwd     := "Start1",
+                   bRunRev     := "Rev1",
+                   rFreqSet    := "FreqSet1",
+                   bFaultReset := "Reset1",
+                   iStat       := "StatWord1",   // IB-область: см. п.5 настроек
+                   iAct        := "FreqAct1");
+
+// Привязка к шине: сверьте адреса со свойствами слейва в TIA!
+%QW96 := "FB_VedaDrive_DB1".wCmd;   // PZD1 -> команда
+%QW98 := "FB_VedaDrive_DB1".wSet;   // PZD2 -> задание частоты
+"FB_VedaDrive_DB1".iStat := %IW96;  // слово состояния
+"FB_VedaDrive_DB1".iAct  := %IW98;  // выходная частота
+
+// ===== Привод 2 (адрес DP = 2) =====
+"FB_VedaDrive_DB2"(bRunFwd     := "Start2",
+                   bRunRev     := "Rev2",
+                   rFreqSet    := "FreqSet2",
+                   bFaultReset := "Reset2",
+                   iStat       := "StatWord2",
+                   iAct        := "FreqAct2");
+
+%QW100 := "FB_VedaDrive_DB2".wCmd;
+%QW102 := "FB_VedaDrive_DB2".wSet;
+"FB_VedaDrive_DB2".iStat := %IW100;
+"FB_VedaDrive_DB2".iAct  := %IW102;
+
+
+
+FUNCTION_BLOCK "FB_PressureCascade"
+{ S7_Optimized_Access := 'FALSE' }
+VAR_INPUT
+    rPress      : REAL;     // Текущее давление, бар (с AI)
+    rSet        : REAL := 2.0;  // Уставка давления, бар
+    rStartBelow : REAL := 1.2;  // Порог пуска очередного насоса, бар
+    rStopAbove  : REAL := 2.2;  // Порог останова насоса, бар
+    rFreqMin    : REAL := 20.0; // Мин. частота, Гц
+    rFreqMax    : REAL := 50.0; // Макс. частота, Гц
+    Kp          : REAL := 15.0; // Пропорц. коэфф., Гц/бар
+    Ti          : REAL := 8.0;  // Время интегрирования, с (0 = без И-части)
+    tStartDelay : TIME := T#5S; // Задержка пуска доп. насоса
+    tStopDelay  : TIME := T#10S;// Задержка останова насоса
+    bEnable     : BOOL;     // Общий разрешающий сигнал (система в работе)
+END_VAR
+VAR_OUTPUT
+    bRun1       : BOOL;     // Пуск насоса 1 -> FB_VedaDrive_DB1.bRunFwd
+    bRun2       : BOOL;     // Пуск насоса 2
+    rFreq       : REAL;     // Общий задатчик частоты -> FB_VedaDrive_*.rFreqSet
+END_VAR
+VAR
+    rIntegral   : REAL;         // Интеграл ошибки
+    tonStart2   : TON_TIME;     // Выдержка пуска 2-го насоса
+    tonStop1    : TON_TIME;     // Выдержка останова насоса
+    tCycle      : TIME := T#100MS; // Период вызова FB (равен циклу OB1, округлённо)
+    dt          : REAL;
+    rErr        : REAL;
+    rP          : REAL;
+    rFreqRaw    : REAL;
+    bClamped    : BOOL;
+BEGIN
+    #dt := TIME_TO_REAL(#tCycle) / 1000.0;  // период в секундах
+
+    // ================= ПИ-регулятор частоты =================
+    #rErr := #rSet - #rPress;
+    #rP   := #Kp * #rErr;
+
+    IF #bEnable AND (#bRun1 OR #bRun2) THEN
+        #rIntegral := #rIntegral + (#rP / #Ti) * #dt;   // И-часть через Ti
+    ELSE
+        #rIntegral := 0.0;      // на останове интегратор сбрасываем
+    END_IF;
+
+    #rFreqRaw := #rP + #rIntegral;
+
+    // Ограничение + защита интегратора от насыщения (anti-windup)
+    #bClamped := FALSE;
+    IF #rFreqRaw > #rFreqMax THEN
+        #rFreqRaw := #rFreqMax;
+        #rIntegral := #rFreqMax - #rP;   // не копим лишнее
+        #bClamped := TRUE;
+    ELSIF #rFreqRaw < #rFreqMin THEN
+        #rFreqRaw := #rFreqMin;
+        #rIntegral := #rFreqMin - #rP;
+        #bClamped := TRUE;
+    END_IF;
+    #rFreq := #rFreqRaw;
+
+    // ================= Каскад: пуск второго насоса =================
+    // Условия: давление ниже порога пуска И первый насос уже на максимуме
+    "tonStart2".IN := #bEnable AND #bRun1 AND NOT #bRun2
+                      AND (#rPress < #rStartBelow)
+                      AND (#rFreq >= #rFreqMax - 0.5);
+    "tonStart2".PT := #tStartDelay;
+    #tonStart2();
+    IF #tonStart2.Q THEN
+        #bRun2 := TRUE;
+    END_IF;
+
+    // ================= Каскад: останов насосов =================
+    // Условия: давление выше порога останова И частота прижата к минимуму
+    "tonStop1".IN := #bEnable AND #bRun2
+                     AND (#rPress > #rStopAbove)
+                     AND (#rFreq <= #rFreqMin + 0.5);
+    "tonStop1".PT := #tStopDelay;
+    #tonStop1();
+    IF #tonStop1.Q THEN
+        #bRun2 := FALSE;        // останавливаем сначала второй насос
+    END_IF;
+
+    // Если работает один насос и давление всё равно высоко — останавливаем и его
+    IF #bRun1 AND NOT #bRun2 AND (#rPress > #rStopAbove) AND (#rFreq <= #rFreqMin + 0.5) THEN
+        "tonStop1".IN := TRUE;
+        "tonStop1".PT := #tStopDelay;
+        #tonStop1();
+        IF #tonStop1.Q THEN
+            #bRun1 := FALSE;
+        END_IF;
+    END_IF;
+
+    // ================= Пуск первого насоса =================
+    IF #bEnable AND NOT #bRun1 THEN
+        IF #rPress < #rStartBelow THEN
+            #bRun1 := TRUE;     // пускаем сразу, без выдержки
+            #rIntegral := 0.0;
+        END_IF;
+    END_IF;
+
+    // Аварийный сброс каскада при снятии разрешения
+    IF NOT #bEnable THEN
+        #bRun1 := FALSE;
+        #bRun2 := FALSE;
+        #rIntegral := 0.0;
+    END_IF;
+
+END_FUNCTION_BLOCK
+
+
+
+// 1. Масштабирование давления
+"NormPress"(MIN := 0, MAX := 27648);
+"rPress" := "NormPress".OUT * 16.0;   // датчик 0-16 бар
+
+// 2. Каскад давления
+"FB_PressureCascade_DB"(rPress  := "rPress",
+                        bEnable := "SystemOn");
+
+// 3. Раздача команд на приводы (адреса сверьте со своей конфигурацией DP)
+"FB_VedaDrive_DB1"(bRunFwd  := "FB_PressureCascade_DB".bRun1,
+                   bRunRev  := FALSE,
+                   rFreqSet := "FB_PressureCascade_DB".rFreq,
+                   bFaultReset := "Reset1",
+                   iStat    := %IW96,
+                   iAct     := %IW98);
+%QW96 := "FB_VedaDrive_DB1".wCmd;
+%QW98 := "FB_VedaDrive_DB1".wSet;
+
+"FB_VedaDrive_DB2"(bRunFwd  := "FB_PressureCascade_DB".bRun2,
+                   bRunRev  := FALSE,
+                   rFreqSet := "FB_PressureCascade_DB".rFreq,
+                   bFaultReset := "Reset2",
+                   iStat    := %IW100,
+                   iAct     := %IW102);
+%QW100 := "FB_VedaDrive_DB2".wCmd;
+%QW102 := "FB_VedaDrive_DB2".wSet;
